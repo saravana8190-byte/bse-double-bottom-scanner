@@ -5,39 +5,38 @@ import pandas as pd
 import yfinance as yf
 
 # ==========================================
-# SETTINGS
+# CONFIGURATION
 # ==========================================
 CSV_FILE = "bse_stocks.csv"
 BATCH_SIZE = 150
 SLEEP_BETWEEN_BATCHES = 3.0
-MIN_AVG_VOLUME = 0          # 0 = don't drop low-volume BSE stocks; set e.g. 20000 if you want liquidity
+MIN_AVG_VOLUME = 0          # Set e.g. 20000 if you want to filter out low-volume stocks
 
 RSI_PERIOD = 14
-RSI_MIN = 35.0              # Set to 20.0 if you want wider rebound range
-RSI_MAX = 70.0              # Set to 100.0 if you only care about RSI > RSI_MIN
+RSI_MIN = 35.0
+RSI_MAX = 70.0
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
 
 def load_bse_tickers(csv_path: str) -> list[str]:
-    """Load BSE equity symbols/codes from Bhavcopy CSV."""
-    df = pd.read_csv(csv_path)
+    """Load BSE equity symbols from tab-separated or comma-separated Bhavcopy CSV."""
+    df = pd.read_csv(csv_path, sep=None, engine="python")
+    df.columns = [str(c).strip() for c in df.columns]
 
-    # Filter equities if FinInstrmTp column exists
     if "FinInstrmTp" in df.columns:
         stk_df = df[df["FinInstrmTp"].astype(str).str.strip().isin(["STK", "EQ"])]
         if not stk_df.empty:
             df = stk_df
 
-    # Prefer TckrSymb; fallback to FinInstrId / SC_CODE if needed
     col_candidates = ["TckrSymb", "Symbol", "SYMBOL", "FinInstrId", "SC_CODE"]
     chosen_col = next((c for c in col_candidates if c in df.columns), None)
 
     if not chosen_col:
         raise ValueError(f"No symbol column found in {csv_path}. Available: {list(df.columns)}")
 
-    raw = (
+    symbols = (
         df[chosen_col]
         .dropna()
         .astype(str)
@@ -48,12 +47,11 @@ def load_bse_tickers(csv_path: str) -> list[str]:
         .tolist()
     )
 
-    tickers = [s if s.endswith(".BO") else f"{s}.BO" for s in raw]
-    return tickers
+    return [s if s.endswith(".BO") else f"{s}.BO" for s in symbols]
 
 
 def compute_wilder_rsi(close: pd.Series, period: int = 14) -> tuple[pd.Series, pd.Series]:
-    """TradingView-style Wilder RSI(14) and 14-period SMA signal line."""
+    """Calculate TradingView-compatible Wilder RSI(14) and 14-period SMA signal line."""
     delta = close.diff()
     gain = delta.clip(lower=0)
     loss = -delta.clip(upper=0)
@@ -87,7 +85,6 @@ def extract_ticker_df(data: pd.DataFrame, ticker: str, is_single: bool) -> pd.Da
         else:
             df = data.copy()
 
-    # Flatten column names if needed
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = [c[0] for c in df.columns]
 
@@ -95,12 +92,12 @@ def extract_ticker_df(data: pd.DataFrame, ticker: str, is_single: bool) -> pd.Da
 
 
 def scan_bse(tickers: list[str]) -> list[dict]:
-    """Scan for Close > SMA(20) and RSI_MIN < RSI(14) < RSI_MAX."""
+    """Scan BSE tickers for RSI in (35, 70), Close > SMA20, and Close > SMA50."""
     matches = []
     valid_history_count = 0
     above_sma20_count = 0
-
     total = len(tickers)
+
     for start in range(0, total, BATCH_SIZE):
         batch = tickers[start : start + BATCH_SIZE]
         end = min(start + BATCH_SIZE, total)
@@ -109,7 +106,7 @@ def scan_bse(tickers: list[str]) -> list[dict]:
         try:
             data = yf.download(
                 tickers=batch,
-                period="4mo",
+                period="6mo",
                 interval="1d",
                 group_by="ticker",
                 auto_adjust=True,
@@ -128,7 +125,7 @@ def scan_bse(tickers: list[str]) -> list[dict]:
                     continue
 
                 close = df["Close"].dropna()
-                if len(close) < 22:
+                if len(close) < 52:
                     continue
 
                 if MIN_AVG_VOLUME > 0 and "Volume" in df.columns:
@@ -144,34 +141,32 @@ def scan_bse(tickers: list[str]) -> list[dict]:
 
                 curr_close = float(close.iloc[-1])
                 curr_sma20 = float(sma20.iloc[-1])
+                curr_sma50 = float(sma50.iloc[-1])
                 curr_rsi = float(rsi.iloc[-1])
+                prev_rsi = float(rsi.iloc[-2])
+                curr_sig = float(rsi_sig.iloc[-1])
+                prev_sig = float(rsi_sig.iloc[-2])
 
-                if pd.isna(curr_sma20) or pd.isna(curr_rsi):
+                if any(pd.isna(x) for x in [curr_sma20, curr_sma50, curr_rsi, prev_rsi, curr_sig, prev_sig]):
                     continue
 
-                # Core filter 1: Price above 20-day SMA
-                if curr_close <= curr_sma20:
-                    continue
-                above_sma20_count += 1
+                if curr_close > curr_sma20:
+                    above_sma20_count += 1
 
-                # Core filter 2: RSI inside (RSI_MIN, RSI_MAX)
-                if not (RSI_MIN < curr_rsi < RSI_MAX):
-                    continue
+                if (RSI_MIN < curr_rsi < RSI_MAX) and (curr_close > curr_sma20) and (curr_close > curr_sma50):
+                    crossed_up = (prev_rsi <= prev_sig) and (curr_rsi > curr_sig)
+                    above_sig = curr_rsi > curr_sig
 
-                curr_sma50 = float(sma50.iloc[-1]) if len(close) >= 50 and not pd.isna(sma50.iloc[-1]) else None
-                curr_sig = float(rsi_sig.iloc[-1]) if not pd.isna(rsi_sig.iloc[-1]) else None
-
-                above_sma50 = (curr_sma50 is not None) and (curr_close > curr_sma50)
-                rsi_above_sig = (curr_sig is not None) and (curr_rsi > curr_sig)
-
-                matches.append({
-                    "symbol": ticker.replace(".BO", ""),
-                    "close": round(curr_close, 2),
-                    "sma20": round(curr_sma20, 2),
-                    "above_sma50": above_sma50,
-                    "rsi": round(curr_rsi, 2),
-                    "rsi_above_sig": rsi_above_sig,
-                })
+                    matches.append({
+                        "symbol": ticker.replace(".BO", ""),
+                        "close": round(curr_close, 2),
+                        "sma20": round(curr_sma20, 2),
+                        "sma50": round(curr_sma50, 2),
+                        "rsi": round(curr_rsi, 2),
+                        "sig": round(curr_sig, 2),
+                        "crossed_up": crossed_up,
+                        "above_sig": above_sig,
+                    })
             except Exception:
                 continue
 
@@ -179,19 +174,22 @@ def scan_bse(tickers: list[str]) -> list[dict]:
 
     print(
         f"Summary: {total} loaded | {valid_history_count} with history | "
-        f"{above_sma20_count} above SMA20 | {len(matches)} matched RSI + SMA20"
+        f"{above_sma20_count} above SMA20 | {len(matches)} matched all filters"
     )
 
     matches.sort(
-        key=lambda x: (x["rsi_above_sig"], x["above_sma50"], x["rsi"]),
+        key=lambda x: (x["crossed_up"], x["above_sig"], x["rsi"]),
         reverse=True,
     )
     return matches
 
 
 def send_telegram(matches: list[dict]):
+    """Send matching stocks to Telegram."""
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print("Telegram env vars missing. Sample matches:", matches[:15])
+        print("Telegram credentials missing. Top 20 matches:")
+        for m in matches[:20]:
+            print(m)
         return
 
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
@@ -199,35 +197,20 @@ def send_telegram(matches: list[dict]):
     if not matches:
         requests.post(url, json={
             "chat_id": TELEGRAM_CHAT_ID,
-            "text": f"⚠️ BSE Scan: 0 stocks matched Close > SMA20 and {RSI_MIN} < RSI < {RSI_MAX}. Check GitHub Actions logs for download count.",
+            "text": f"📊 BSE Scan Complete: 0 stocks matched {RSI_MIN} < RSI < {RSI_MAX} & Close > SMA20 & SMA50.",
         })
         return
 
     header = (
-        f"📊 *BSE Scan ({len(matches)} Matches)*\n"
-        f"Rule: `Close > SMA20` & `{RSI_MIN} < RSI < {RSI_MAX}`\n"
-        f"🟢 = RSI > Signal | 50d = Also > SMA50\n\n"
+        f"📊 *BSE Swing Scan ({len(matches)} Matches)*\n"
+        f"Filter: `{RSI_MIN} < RSI < {RSI_MAX}` | `Close > SMA20 & SMA50`\n"
+        f"⚡ = Crossed Up | ✅ = RSI > Signal | ⏳ = Below Signal\n\n"
     )
 
     msg = header
-    for m in matches[:60]:  # Cap Telegram message size cleanly
-        dot = "🟢" if m["rsi_above_sig"] else "⚪"
-        s50 = " | >SMA50" if m["above_sma50"] else ""
-        line = f"{dot} *{m['symbol']}* ₹{m['close']} | SMA20: `{m['sma20']}` | RSI: `{m['rsi']}`{s50}\n"
-        if len(msg) + len(line) > 3800:
-            requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": msg, "parse_mode": "Markdown"})
-            msg = line
-            time.sleep(0.4)
-        else:
-            msg += line
-
-    if msg:
-        requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": msg, "parse_mode": "Markdown"})
-
-
-if __name__ == "__main__":
-    tickers = load_bse_tickers(CSV_FILE)
-    print(f"Loaded {len(tickers)} tickers from {CSV_FILE}")
-    results = scan_bse(tickers)
-    send_telegram(results)
-    
+    for m in matches[:60]:
+        badge = "⚡" if m["crossed_up"] else ("✅" if m["above_sig"] else "⏳")
+        line = (
+            f"{badge} *{m['symbol']}* ₹{m['close']} | RSI `{m['rsi']}` (Sig `{m['sig']}`)\n"
+            f"   SMA20:
+        
