@@ -1,382 +1,233 @@
-import contextlib
-import io
-import logging
-import math
 import os
 import time
-from typing import Dict, List, Optional, Tuple
-
-import numpy as np
-import pandas as pd
 import requests
+import pandas as pd
 import yfinance as yf
 
+# ==========================================
+# SETTINGS
+# ==========================================
+CSV_FILE = "bse_stocks.csv"
+BATCH_SIZE = 150
+SLEEP_BETWEEN_BATCHES = 3.0
+MIN_AVG_VOLUME = 0          # 0 = don't drop low-volume BSE stocks; set e.g. 20000 if you want liquidity
 
-CSV_PATH = "bse_stocks.csv"
-BATCH_SIZE = 40
-BATCH_SLEEP_SECONDS = 2.0
-MAX_RETRIES = 2
-MIN_PRICE = 20.0
-MIN_TURNOVER_RS = 5_000_000.0  # ₹50 lakh daily turnover filter for cleaner equity liquidity
-BOTTOM_TOLERANCE = 0.035        # ~3.5% tolerance between first and second bottom
-LOOKBACK_DAYS = 140
-MIN_BARS_REQUIRED = 65
+RSI_PERIOD = 14
+RSI_MIN = 35.0              # Set to 20.0 if you want wider rebound range
+RSI_MAX = 70.0              # Set to 100.0 if you only care about RSI > RSI_MIN
 
-ETF_KEYWORDS = (
-    "ETF",
-    "BEES",
-    "IETF",
-    "NIFTY",
-    "SENSEX",
-    "BANKEX",
-    "NEXT50",
-    "MID150",
-    "SMALL250",
-    "GOLD",
-    "SILVER",
-    "LIQUID",
-    "GILT",
-    "MON100",
-    "MAFANG",
-    "HNGSNGBEES",
-    "SETF",
-)
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
 
-logging.getLogger("yfinance").setLevel(logging.CRITICAL)
-logging.getLogger("yfinance").disabled = True
+def load_bse_tickers(csv_path: str) -> list[str]:
+    """Load BSE equity symbols/codes from Bhavcopy CSV."""
+    df = pd.read_csv(csv_path)
+
+    # Filter equities if FinInstrmTp column exists
+    if "FinInstrmTp" in df.columns:
+        stk_df = df[df["FinInstrmTp"].astype(str).str.strip().isin(["STK", "EQ"])]
+        if not stk_df.empty:
+            df = stk_df
+
+    # Prefer TckrSymb; fallback to FinInstrId / SC_CODE if needed
+    col_candidates = ["TckrSymb", "Symbol", "SYMBOL", "FinInstrId", "SC_CODE"]
+    chosen_col = next((c for c in col_candidates if c in df.columns), None)
+
+    if not chosen_col:
+        raise ValueError(f"No symbol column found in {csv_path}. Available: {list(df.columns)}")
+
+    raw = (
+        df[chosen_col]
+        .dropna()
+        .astype(str)
+        .str.strip()
+        .replace("", pd.NA)
+        .dropna()
+        .unique()
+        .tolist()
+    )
+
+    tickers = [s if s.endswith(".BO") else f"{s}.BO" for s in raw]
+    return tickers
 
 
-def compute_rsi(close: pd.Series, period: int = 14) -> pd.Series:
+def compute_wilder_rsi(close: pd.Series, period: int = 14) -> tuple[pd.Series, pd.Series]:
+    """TradingView-style Wilder RSI(14) and 14-period SMA signal line."""
     delta = close.diff()
-    gain = delta.clip(lower=0.0)
-    loss = -delta.clip(upper=0.0)
-    avg_gain = gain.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
-    avg_loss = loss.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
-    rs = avg_gain / avg_loss.replace(0.0, np.nan)
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+
+    avg_gain = gain.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+
+    rs = avg_gain / avg_loss
     rsi = 100.0 - (100.0 / (1.0 + rs))
-    return rsi.where(avg_loss != 0.0, 100.0)
+    signal = rsi.rolling(window=period).mean()
+    return rsi, signal
 
 
-def detect_candlestick_signal(opens: np.ndarray, highs: np.ndarray, lows: np.ndarray, closes: np.ndarray) -> str:
-    if len(closes) < 2:
-        return "Neutral"
+def extract_ticker_df(data: pd.DataFrame, ticker: str, is_single: bool) -> pd.DataFrame:
+    """Safely extract single-ticker OHLCV DataFrame from yf.download output."""
+    if data is None or data.empty:
+        return pd.DataFrame()
 
-    o1, h1, l1, c1 = opens[-2], highs[-2], lows[-2], closes[-2]
-    o2, h2, l2, c2 = opens[-1], highs[-1], lows[-1], closes[-1]
-
-    body2 = abs(c2 - o2)
-    range2 = max(h2 - l2, 1e-6)
-    lower_wick2 = min(o2, c2) - l2
-    upper_wick2 = h2 - max(o2, c2)
-
-    # Bullish engulfing after a red/pullback bar
-    if c1 < o1 and c2 > o2 and o2 <= c1 * 1.005 and c2 >= o1 * 0.995 and body2 > range2 * 0.5:
-        return "Bullish Engulfing"
-
-    # Hammer / bullish rejection wick
-    if c2 >= o2 and lower_wick2 >= body2 * 1.8 and upper_wick2 <= body2 * 0.5:
-        return "Bullish Hammer"
-
-    # Strong bullish expansion bar
-    if c2 > o2 and body2 >= range2 * 0.65:
-        return "Strong Bullish Candle"
-
-    return "Constructive Close"
-
-
-def load_equity_only_tickers(csv_path: str) -> Tuple[List[str], int, int]:
-    df = pd.read_csv(csv_path, sep=None, engine="python", dtype=str)
-    df.columns = [str(c).strip() for c in df.columns]
-
-    if "FinInstrmId" not in df.columns:
-        raise ValueError(f"'FinInstrmId' column not found in {csv_path}. Columns: {list(df.columns)}")
-
-    df["FinInstrmId"] = df["FinInstrmId"].astype(str).str.strip()
-    df = df[df["FinInstrmId"].str.len() > 0].copy()
-    total_raw = len(df)
-
-    # Keep Cash Market (CM) if Sgmt column is present
-    if "Sgmt" in df.columns:
-        sgmt_vals = df["Sgmt"].astype(str).str.strip().str.upper()
-        if (sgmt_vals == "CM").any():
-            df = df[sgmt_vals == "CM"].copy()
-
-    # Keep regular equity instrument types/series when present, excluding debt/ETF/index groups
-    for col in ("FinInstrmTp", "InstrmTp", "InstrTp"):
-        if col in df.columns:
-            tp_vals = df[col].astype(str).str.strip().str.upper()
-            non_empty = tp_vals[tp_vals != ""]
-            if not non_empty.empty:
-                eq_tp = tp_vals.isin({"EQ", "STK", "EQUITY"})
-                if eq_tp.any():
-                    df = df[eq_tp].copy()
-            break
-
-    if "SctySrs" in df.columns:
-        srs_vals = df["SctySrs"].astype(str).str.strip().str.upper()
-        non_empty_srs = srs_vals[srs_vals != ""]
-        if not non_empty_srs.empty:
-            allowed_srs = {"EQ", "B", "T", "X", "M", "SM", "ST", "STC", "IT"}
-            srs_mask = srs_vals.isin(allowed_srs)
-            if srs_mask.any():
-                df = df[srs_mask].copy()
-
-    # Exclude non-equity ISINs (Indian operating company equity shares generally start with 'INE' and have '01' at chars 8-9)
-    if "ISIN" in df.columns:
-        isin_vals = df["ISIN"].astype(str).str.strip().str.upper()
-        valid_isin_mask = isin_vals.str.len() == 12
-        if valid_isin_mask.any():
-            eq_isin_mask = isin_vals.str.startswith("INE") & (isin_vals.str[7:9] == "01")
-            if eq_isin_mask.any():
-                df = df[eq_isin_mask].copy()
-
-    # Exclude ETFs / index funds by name or symbol keywords
-    text_cols = [c for c in ("FinInstrmNm", "TckrSymb", "SctyNm", "Desc") if c in df.columns]
-    if text_cols:
-        combined_text = pd.Series("", index=df.index, dtype=str)
-        for c in text_cols:
-            combined_text = combined_text + " " + df[c].astype(str).str.upper()
-        etf_mask = pd.Series(False, index=df.index)
-        for kw in ETF_KEYWORDS:
-            etf_mask = etf_mask | combined_text.str.contains(kw, regex=False)
-        df = df[~etf_mask].copy()
-
-    # Apply price and turnover filters when present
-    close_col = next((c for c in ("ClsPric", "LastPric", "PrvsClsgPric", "Close") if c in df.columns), None)
-    turn_col = next((c for c in ("TtlTrfVal", "TtlTradgVal", "Turnover", "Val") if c in df.columns), None)
-
-    if close_col is not None:
-        prices = pd.to_numeric(df[close_col], errors="coerce")
-        df = df[prices >= MIN_PRICE].copy()
-
-    if turn_col is not None:
-        turnover = pd.to_numeric(df.loc[df.index, turn_col], errors="coerce")
-        df = df[turnover >= MIN_TURNOVER_RS].copy()
-
-    codes = df["FinInstrmId"].drop_duplicates().tolist()
-    tickers = [f"{code}.BO" if not code.endswith(".BO") else code for code in codes]
-    return tickers, total_raw, len(tickers)
-
-
-def extract_ticker_df(raw_data: pd.DataFrame, ticker: str, single_ticker: bool) -> Optional[pd.DataFrame]:
-    if raw_data is None or raw_data.empty:
-        return None
-
-    try:
-        if single_ticker:
-            df = raw_data.copy()
-        else:
-            if isinstance(raw_data.columns, pd.MultiIndex):
-                level0 = set(raw_data.columns.get_level_values(0))
-                level1 = set(raw_data.columns.get_level_values(1))
-                if ticker in level0:
-                    df = raw_data[ticker].copy()
-                elif ticker in level1:
-                    df = raw_data.xs(ticker, level=1, axis=1).copy()
-                else:
-                    return None
+    if is_single:
+        df = data.copy()
+    else:
+        if isinstance(data.columns, pd.MultiIndex):
+            lvl0 = data.columns.get_level_values(0)
+            lvl1 = data.columns.get_level_values(-1)
+            if ticker in lvl0:
+                df = data[ticker].copy()
+            elif ticker in lvl1:
+                df = data.xs(ticker, axis=1, level=-1).copy()
             else:
-                return None
-    except Exception:
-        return None
+                return pd.DataFrame()
+        else:
+            df = data.copy()
 
-    required_cols = {"Open", "High", "Low", "Close"}
-    if not required_cols.issubset(set(df.columns)):
-        return None
+    # Flatten column names if needed
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = [c[0] for c in df.columns]
 
-    df = df.dropna(subset=["Open", "High", "Low", "Close"]).copy()
-    if len(df) < MIN_BARS_REQUIRED:
-        return None
-
-    return df.tail(LOOKBACK_DAYS).copy()
+    return df
 
 
-def detect_swing_setup(df: pd.DataFrame) -> Optional[Dict[str, object]]:
-    opens = df["Open"].astype(float).to_numpy()
-    highs = df["High"].astype(float).to_numpy()
-    lows = df["Low"].astype(float).to_numpy()
-    closes = df["Close"].astype(float).to_numpy()
+def scan_bse(tickers: list[str]) -> list[dict]:
+    """Scan for Close > SMA(20) and RSI_MIN < RSI(14) < RSI_MAX."""
+    matches = []
+    valid_history_count = 0
+    above_sma20_count = 0
 
-    sma20_series = pd.Series(closes).rolling(20).mean()
-    sma50_series = pd.Series(closes).rolling(50).mean()
-    rsi14_series = compute_rsi(pd.Series(closes), period=14)
+    total = len(tickers)
+    for start in range(0, total, BATCH_SIZE):
+        batch = tickers[start : start + BATCH_SIZE]
+        end = min(start + BATCH_SIZE, total)
+        print(f"[{start + 1}-{end} / {total}] Downloading...")
 
-    latest_close = float(closes[-1])
-    latest_sma20 = float(sma20_series.iloc[-1])
-    latest_sma50 = float(sma50_series.iloc[-1])
-    latest_rsi14 = float(rsi14_series.iloc[-1])
-
-    if any(math.isnan(x) or math.isinf(x) for x in (latest_close, latest_sma20, latest_sma50, latest_rsi14)):
-        return None
-
-    # Require price aligned with 20 & 50 SMA and constructive 14-period RSI
-    if latest_close < latest_sma50 * 0.98 or latest_close < latest_sma20 * 0.97:
-        return None
-    if latest_rsi14 < 48.0 or latest_rsi14 > 72.0:
-        return None
-
-    n = len(lows)
-    search_start = max(10, n - 90)
-    best_setup: Optional[Dict[str, object]] = None
-
-    for i in range(search_start, n - 12):
-        if lows[i] > lows[i - 1] or lows[i] > lows[i + 1]:
-            continue
-        b1 = float(lows[i])
-        if b1 <= 0:
-            continue
-
-        for j in range(i + 5, n - 2):
-            if lows[j] > lows[j - 1] or lows[j] > lows[j + 1]:
-                continue
-            b2 = float(lows[j])
-
-            diff_pct = abs(b2 - b1) / b1
-            if diff_pct > BOTTOM_TOLERANCE:
-                continue
-
-            neckline = float(np.max(highs[i : max(j + 1, n - 1)]))
-            trough_low = min(b1, b2)
-
-            if neckline <= trough_low * 1.03:
-                continue
-
-            # Price approaching (within ~7% below) or breaking cleanly above neckline
-            if latest_close < neckline * 0.93 or latest_close > neckline * 1.08:
-                continue
-
-            # Fibonacci retracement & extension levels across the swing leg (trough_low -> neckline)
-            swing_range = neckline - trough_low
-            fib_382 = round(neckline - 0.382 * swing_range, 2)
-            fib_618 = round(neckline - 0.618 * swing_range, 2)
-            fib_ext_1272 = round(trough_low + 1.272 * swing_range, 2)
-            fib_ext_1618 = round(trough_low + 1.618 * swing_range, 2)
-
-            breakout_price = round(neckline * 1.003, 2)
-            stop_loss = round(min(trough_low * 0.985, fib_618 * 0.985), 2)
-            measured_target = round(neckline + swing_range, 2)
-            target_price = round(min(measured_target, fib_ext_1618), 2)
-
-            if stop_loss >= breakout_price or target_price <= breakout_price:
-                continue
-
-            candle_signal = detect_candlestick_signal(opens, highs, lows, closes)
-            proximity_score = abs(latest_close - neckline) / neckline
-
-            if best_setup is None or proximity_score < float(best_setup["proximity_score"]):
-                best_setup = {
-                    "close": round(latest_close, 2),
-                    "sma20": round(latest_sma20, 2),
-                    "sma50": round(latest_sma50, 2),
-                    "rsi14": round(latest_rsi14, 1),
-                    "bottom1": round(b1, 2),
-                    "bottom2": round(b2, 2),
-                    "diff_pct": round(diff_pct * 100.0, 2),
-                    "neckline": round(neckline, 2),
-                    "fib_382": fib_382,
-                    "fib_618": fib_618,
-                    "fib_ext_1272": fib_ext_1272,
-                    "candle": candle_signal,
-                    "breakout": breakout_price,
-                    "stop_loss": stop_loss,
-                    "target": target_price,
-                    "proximity_score": proximity_score,
-                }
-
-    return best_setup
-
-
-def download_batch_with_retry(batch: List[str]) -> Optional[pd.DataFrame]:
-    for attempt in range(MAX_RETRIES + 1):
         try:
-            sink_out, sink_err = io.StringIO(), io.StringIO()
-            with contextlib.redirect_stdout(sink_out), contextlib.redirect_stderr(sink_err):
-                data = yf.download(
-                    tickers=batch,
-                    period="7mo",
-                    interval="1d",
-                    group_by="ticker",
-                    auto_adjust=True,
-                    threads=True,
-                    progress=False,
-                )
-            if data is not None and not data.empty:
-                return data
-        except Exception as exc:
-            msg = str(exc).lower()
-            if "rate limit" in msg or "too many requests" in msg:
-                time.sleep(BATCH_SLEEP_SECONDS * (attempt + 2) * 2)
+            data = yf.download(
+                tickers=batch,
+                period="4mo",
+                interval="1d",
+                group_by="ticker",
+                auto_adjust=True,
+                threads=False,
+                progress=False,
+            )
+        except Exception as e:
+            print(f"Batch {start + 1}-{end} error: {e}")
+            time.sleep(SLEEP_BETWEEN_BATCHES * 2)
+            continue
+
+        for ticker in batch:
+            try:
+                df = extract_ticker_df(data, ticker, len(batch) == 1)
+                if df.empty or "Close" not in df.columns:
+                    continue
+
+                close = df["Close"].dropna()
+                if len(close) < 22:
+                    continue
+
+                if MIN_AVG_VOLUME > 0 and "Volume" in df.columns:
+                    avg_vol = float(df["Volume"].dropna().tail(20).mean())
+                    if pd.isna(avg_vol) or avg_vol < MIN_AVG_VOLUME:
+                        continue
+
+                valid_history_count += 1
+
+                sma20 = close.rolling(window=20).mean()
+                sma50 = close.rolling(window=50).mean()
+                rsi, rsi_sig = compute_wilder_rsi(close, period=RSI_PERIOD)
+
+                curr_close = float(close.iloc[-1])
+                curr_sma20 = float(sma20.iloc[-1])
+                curr_rsi = float(rsi.iloc[-1])
+
+                if pd.isna(curr_sma20) or pd.isna(curr_rsi):
+                    continue
+
+                # Core filter 1: Price above 20-day SMA
+                if curr_close <= curr_sma20:
+                    continue
+                above_sma20_count += 1
+
+                # Core filter 2: RSI inside (RSI_MIN, RSI_MAX)
+                if not (RSI_MIN < curr_rsi < RSI_MAX):
+                    continue
+
+                curr_sma50 = float(sma50.iloc[-1]) if len(close) >= 50 and not pd.isna(sma50.iloc[-1]) else None
+                curr_sig = float(rsi_sig.iloc[-1]) if not pd.isna(rsi_sig.iloc[-1]) else None
+
+                above_sma50 = (curr_sma50 is not None) and (curr_close > curr_sma50)
+                rsi_above_sig = (curr_sig is not None) and (curr_rsi > curr_sig)
+
+                matches.append({
+                    "symbol": ticker.replace(".BO", ""),
+                    "close": round(curr_close, 2),
+                    "sma20": round(curr_sma20, 2),
+                    "above_sma50": above_sma50,
+                    "rsi": round(curr_rsi, 2),
+                    "rsi_above_sig": rsi_above_sig,
+                })
+            except Exception:
                 continue
-        if attempt < MAX_RETRIES:
-            time.sleep(BATCH_SLEEP_SECONDS)
-    return None
+
+        time.sleep(SLEEP_BETWEEN_BATCHES)
+
+    print(
+        f"Summary: {total} loaded | {valid_history_count} with history | "
+        f"{above_sma20_count} above SMA20 | {len(matches)} matched RSI + SMA20"
+    )
+
+    matches.sort(
+        key=lambda x: (x["rsi_above_sig"], x["above_sma50"], x["rsi"]),
+        reverse=True,
+    )
+    return matches
 
 
-def send_telegram_message(text: str) -> None:
-    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
-    if not token or not chat_id:
-        print("Telegram credentials not set; skipping Telegram notification.")
+def send_telegram(matches: list[dict]):
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        print("Telegram env vars missing. Sample matches:", matches[:15])
         return
 
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    chunks = [text[i : i + 3900] for i in range(0, len(text), 3900)]
-    for chunk in chunks:
-        resp = requests.post(
-            url,
-            json={"chat_id": chat_id, "text": chunk, "parse_mode": "HTML"},
-            timeout=20,
-        )
-        resp.raise_for_status()
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
 
+    if not matches:
+        requests.post(url, json={
+            "chat_id": TELEGRAM_CHAT_ID,
+            "text": f"⚠️ BSE Scan: 0 stocks matched Close > SMA20 and {RSI_MIN} < RSI < {RSI_MAX}. Check GitHub Actions logs for download count.",
+        })
+        return
 
-def main() -> None:
-    tickers, total_raw, filtered_count = load_equity_only_tickers(CSV_PATH)
-    print(f"Loaded {total_raw} raw rows from {CSV_PATH}; filtered to {filtered_count} liquid BSE equities (ETFs excluded).")
+    header = (
+        f"📊 *BSE Scan ({len(matches)} Matches)*\n"
+        f"Rule: `Close > SMA20` & `{RSI_MIN} < RSI < {RSI_MAX}`\n"
+        f"🟢 = RSI > Signal | 50d = Also > SMA50\n\n"
+    )
 
-    matches: List[Tuple[str, Dict[str, object]]] = []
-    scanned_count = 0
-
-    for idx in range(0, len(tickers), BATCH_SIZE):
-        batch = tickers[idx : idx + BATCH_SIZE]
-        batch_data = download_batch_with_retry(batch)
-        if batch_data is not None:
-            for ticker in batch:
-                scanned_count += 1
-                df = extract_ticker_df(batch_data, ticker, single_ticker=(len(batch) == 1))
-                if df is None:
-                    continue
-                setup = detect_swing_setup(df)
-                if setup is not None:
-                    matches.append((ticker, setup))
+    msg = header
+    for m in matches[:60]:  # Cap Telegram message size cleanly
+        dot = "🟢" if m["rsi_above_sig"] else "⚪"
+        s50 = " | >SMA50" if m["above_sma50"] else ""
+        line = f"{dot} *{m['symbol']}* ₹{m['close']} | SMA20: `{m['sma20']}` | RSI: `{m['rsi']}`{s50}\n"
+        if len(msg) + len(line) > 3800:
+            requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": msg, "parse_mode": "Markdown"})
+            msg = line
+            time.sleep(0.4)
         else:
-            scanned_count += len(batch)
+            msg += line
 
-        if idx + BATCH_SIZE < len(tickers):
-            time.sleep(BATCH_SLEEP_SECONDS)
-
-    print(f"Scanned {scanned_count} equities. Matched {len(matches)} swing setups.")
-
-    if matches:
-        lines = [f"<b>BSE Equity Swing Setups ({len(matches)} found)</b>\n"]
-        for ticker, s in matches[:15]:
-            lines.append(
-                f"<b>{ticker}</b> | Close: ₹{s['close']} | RSI(14): {s['rsi14']} | SMA20/50: ₹{s['sma20']}/₹{s['sma50']}\n"
-                f"W-Bottoms: ₹{s['bottom1']} / ₹{s['bottom2']} ({s['diff_pct']}% diff) | Neckline: ₹{s['neckline']}\n"
-                f"Fib 38.2/61.8: ₹{s['fib_382']}/₹{s['fib_618']} | Fib 1.272: ₹{s['fib_ext_1272']} | Candle: {s['candle']}\n"
-                f"Trigger: <b>₹{s['breakout']}</b> | SL: <b>₹{s['stop_loss']}</b> | Target: <b>₹{s['target']}</b>\n"
-            )
-        send_telegram_message("\n".join(lines))
-    else:
-        print("No BSE equities matched the swing criteria today.")
-        send_telegram_message(
-            f"<b>BSE Equity Swing Scanner</b>\n"
-            f"Filtered & scanned <b>{scanned_count}</b> equities out of {total_raw} Bhavcopy rows (ETFs excluded).\n"
-            f"No matching Double Bottom + SMA(20/50) + RSI(14) setups today."
-        )
+    if msg:
+        requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": msg, "parse_mode": "Markdown"})
 
 
 if __name__ == "__main__":
-    main()
-                
+    tickers = load_bse_tickers(CSV_FILE)
+    print(f"Loaded {len(tickers)} tickers from {CSV_FILE}")
+    results = scan_bse(tickers)
+    send_telegram(results)
+    
